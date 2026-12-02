@@ -6390,13 +6390,13 @@ impl SessionManager {
       let json = platform::format_exported_cookies_json(&specs, (now_ms() / 1000) as i64);
       platform::write_cookie_clipboard(app, json).await
     }
-    #[cfg(windows)]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     {
       let urls = Self::collect_provider_cookie_urls(&spec);
       let specs_res = self
-        .read_windows_cookie_specs_for_hosts(app, &locked, &key, spec.allowed_hosts.clone(), urls)
+        .read_data_dir_cookie_specs_for_hosts(app, &locked, &key, spec.allowed_hosts.clone(), urls)
         .await;
-      let summary_res = self.read_windows_cookies_for_url(app, &locked, &key, url).await;
+      let summary_res = self.read_data_dir_cookies_for_url(app, &locked, &key, url).await;
       drop(locked);
       let specs = specs_res?;
       if specs.is_empty() {
@@ -6441,16 +6441,10 @@ impl SessionManager {
       let json = platform::format_exported_cookies_json(&specs, (now_ms() / 1000) as i64);
       platform::mobile::copy_profile_cookie(app, &key.uuid, url.as_str(), Some(json)).await
     }
-    #[cfg(not(any(target_os = "macos", windows, mobile)))]
-    {
-      drop(locked);
-      let _ = (app, url);
-      Err("当前平台不支持复制 Cookie".to_string())
-    }
   }
 
-  #[cfg(windows)]
-  async fn read_windows_webview_cookies(
+  #[cfg(all(desktop, not(target_os = "macos")))]
+  async fn read_data_dir_webview_cookies(
     webview: tauri::Webview,
     url: Url,
   ) -> Result<(String, platform::CookieExpirySummary), String> {
@@ -6486,8 +6480,8 @@ impl SessionManager {
     .map_err(|_| "读取账号 Cookie 中断".to_string())?
   }
 
-  #[cfg(windows)]
-  async fn read_windows_cookies_for_url(
+  #[cfg(all(desktop, not(target_os = "macos")))]
+  async fn read_data_dir_cookies_for_url(
     &self,
     app: &AppHandle,
     locked: &InnerState,
@@ -6518,7 +6512,7 @@ impl SessionManager {
         .on_navigation(|url| url.as_str() == "about:blank")
         .focused(false);
         let builder =
-          platform::with_windows_account_proxy(builder, proxy.as_ref(), &app.config().identifier)?;
+          platform::with_desktop_account_proxy(builder, proxy.as_ref(), &app.config().identifier)?;
         let (position, size) = Self::initial_hidden_child_rect(&window);
         let webview = window.add_child(builder, position, size)
           .map_err(|_| "无法打开该账号的会话资料，请重试".to_string())?;
@@ -6529,7 +6523,7 @@ impl SessionManager {
 
     let result = async {
       platform::verify_desktop_profile_binding(&webview, uuid, &profile_dir).await?;
-      Self::read_windows_webview_cookies(webview.clone(), url).await
+      Self::read_data_dir_webview_cookies(webview.clone(), url).await
     }.await;
     if temporary {
       let _ = webview.close();
@@ -6537,8 +6531,8 @@ impl SessionManager {
     result
   }
 
-  #[cfg(windows)]
-  async fn read_windows_cookie_specs_for_hosts(
+  #[cfg(all(desktop, not(target_os = "macos")))]
+  async fn read_data_dir_cookie_specs_for_hosts(
     &self,
     app: &AppHandle,
     locked: &InnerState,
@@ -6578,7 +6572,7 @@ impl SessionManager {
         .on_navigation(|url| url.as_str() == "about:blank")
         .focused(false);
         let builder =
-          platform::with_windows_account_proxy(builder, proxy.as_ref(), &app.config().identifier)?;
+          platform::with_desktop_account_proxy(builder, proxy.as_ref(), &app.config().identifier)?;
         let (position, size) = Self::initial_hidden_child_rect(&window);
         let webview = window
           .add_child(builder, position, size)
@@ -6603,7 +6597,7 @@ impl SessionManager {
             None => None,
           }
         };
-        let mut push_win_cookie = |cookie: &tauri::webview::Cookie<'_>, fallback_host: &str| {
+        let mut push_cookie = |cookie: &tauri::webview::Cookie<'_>, fallback_host: &str| {
           let max_age_secs = match cookie.expires_datetime() {
             None => None,
             Some(dt) => match platform::unix_secs_i64_to_ms(dt.unix_timestamp()) {
@@ -6654,7 +6648,7 @@ impl SessionManager {
 
         if let Ok(all_cookies) = wv_clone.cookies() {
           for cookie in &all_cookies {
-            push_win_cookie(cookie, "");
+            push_cookie(cookie, "");
           }
         } else {
           for url in urls {
@@ -6663,7 +6657,7 @@ impl SessionManager {
             };
             let fallback_host = url.host_str().unwrap_or("").to_ascii_lowercase();
             for cookie in &cookies {
-              push_win_cookie(cookie, &fallback_host);
+              push_cookie(cookie, &fallback_host);
             }
           }
         }
@@ -6728,14 +6722,11 @@ impl SessionManager {
           .on_navigation(|nav_url| nav_url.as_str() == "about:blank")
           .focused(false)
           .data_directory(profile_dir.to_path_buf());
-          #[cfg(windows)]
-          {
-            builder = platform::with_windows_account_proxy(
-              builder,
-              proxy.as_ref(),
-              &app.config().identifier,
-            )?;
-          }
+          builder = platform::with_desktop_account_proxy(
+            builder,
+            proxy.as_ref(),
+            &app.config().identifier,
+          )?;
           let (position, size) = Self::initial_hidden_child_rect(&window);
           let temp_wv = window
             .add_child(builder, position, size)
@@ -6752,14 +6743,11 @@ impl SessionManager {
             .map_err(|err| format!("写入 Cookie 失败: {err}"))?;
         }
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        #[cfg(windows)]
-        {
-          if created_temp {
-            let _ = wv.cookies();
-            if let Ok((_, summary)) = Self::read_windows_webview_cookies(wv.clone(), url.clone()).await
-            {
-              return Ok(Some(summary));
-            }
+        if created_temp {
+          let _ = wv.cookies();
+          if let Ok((_, summary)) = Self::read_data_dir_webview_cookies(wv.clone(), url.clone()).await
+          {
+            return Ok(Some(summary));
           }
         }
         Ok(None)
@@ -7141,13 +7129,13 @@ impl SessionManager {
           .join("; "),
       );
     }
-    #[cfg(windows)]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     {
       let spec = resolve_provider(&key.provider_id).ok_or_else(|| "未找到 Cue 配置".to_string())?;
       let urls = Self::collect_provider_cookie_urls(&spec);
       let locked = self.inner.lock().await;
       let specs = self
-        .read_windows_cookie_specs_for_hosts(app, &locked, key, spec.allowed_hosts.clone(), urls)
+        .read_data_dir_cookie_specs_for_hosts(app, &locked, key, spec.allowed_hosts.clone(), urls)
         .await?;
       return Ok(
         specs
@@ -7174,11 +7162,6 @@ impl SessionManager {
           .collect::<Vec<_>>()
           .join("; "),
       );
-    }
-    #[cfg(not(any(target_os = "macos", windows, mobile)))]
-    {
-      let _ = (app, key);
-      Ok(String::new())
     }
   }
 
@@ -8060,12 +8043,12 @@ impl SessionManager {
       let (header, _) = platform::read_macos_cookies_for_url(app, parsed_uuid, url).await?;
       return Ok(header);
     }
-    #[cfg(windows)]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     {
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
       let locked = self.inner.lock().await;
       let (header, _) = self
-        .read_windows_cookies_for_url(app, &locked, key, url)
+        .read_data_dir_cookies_for_url(app, &locked, key, url)
         .await?;
       return Ok(header);
     }
@@ -8084,11 +8067,6 @@ impl SessionManager {
           .collect::<Vec<_>>()
           .join("; "),
       );
-    }
-    #[cfg(not(any(target_os = "macos", windows, mobile)))]
-    {
-      let _ = (app, spec);
-      Err("当前平台暂不支持协议 Cookie 读取".to_string())
     }
   }
 
@@ -10322,7 +10300,7 @@ impl SessionManager {
         }
       }
 
-      #[cfg(windows)]
+      #[cfg(all(desktop, not(target_os = "macos")))]
       {
         let key = AccountKey {
           provider_id: acc.provider_id.clone(),
@@ -10331,7 +10309,7 @@ impl SessionManager {
         let urls = Self::collect_provider_cookie_urls(&spec);
         let locked = self.inner.lock().await;
         if let Ok(list) = self
-          .read_windows_cookie_specs_for_hosts(
+          .read_data_dir_cookie_specs_for_hosts(
             app,
             &locked,
             &key,
@@ -10372,11 +10350,6 @@ impl SessionManager {
             })
             .collect();
         }
-      }
-
-      #[cfg(not(any(target_os = "macos", windows, mobile)))]
-      {
-        let _ = (app, &spec);
       }
 
       if !cookie_specs.is_empty() {
@@ -12552,9 +12525,11 @@ impl SessionManager {
         Arc::clone(alive_flag),
         Arc::clone(load_gen),
       );
-      #[cfg(windows)]
-      let builder =
-        platform::with_windows_account_proxy(builder, proxy_url.as_ref(), &app.config().identifier)?;
+      let builder = platform::with_desktop_account_proxy(
+        builder,
+        proxy_url.as_ref(),
+        &app.config().identifier,
+      )?;
       let result = main_win.add_child(builder, init_pos, init_size);
 
       match result {
@@ -12630,6 +12605,30 @@ impl SessionManager {
     let _ = timezone;
     #[cfg(target_os = "macos")]
     platform::configure_desktop_proxy(webview, proxy_url).await?;
+    #[cfg(target_os = "linux")]
+    platform::configure_linux_proxy(webview, proxy_url).await?;
+    #[cfg(target_os = "linux")]
+    if uses_proxy {
+      let mgr = Arc::clone(self);
+      let app = app.clone();
+      let key = key.clone();
+      platform::on_linux_navigation_failed(webview, move || {
+        let mgr = Arc::clone(&mgr);
+        let app = app.clone();
+        let key = key.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr
+            .fail_initial_proxy_load(
+              &app,
+              key,
+              view_instance_id,
+              "页面加载失败，请检查该账号的代理地址和连接",
+            )
+            .await;
+        });
+      })
+      .await?;
+    }
     #[cfg(target_os = "macos")]
     if uses_proxy {
       let mgr = Arc::clone(self);
@@ -12768,7 +12767,7 @@ impl SessionManager {
     #[cfg(not(windows))]
     let _ = is_cold_start;
 
-    #[cfg(windows)]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     std::fs::create_dir_all(&profile_dir).map_err(|e| format!("创建资料目录失败: {e}"))?;
 
     let webview_label = format!("account-{view_instance_id}");
@@ -13152,7 +13151,7 @@ impl SessionManager {
     let parsed_uuid = Uuid::parse_str(&account.uuid).map_err(|e| format!("非法 UUID: {e}"))?;
     let profile_dir = app_data_dir.join("profiles").join(&account.uuid);
 
-    #[cfg(windows)]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     std::fs::create_dir_all(&profile_dir).map_err(|e| format!("创建资料目录失败: {e}"))?;
 
     let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
@@ -13795,12 +13794,12 @@ impl SessionManager {
       };
       let proxy_str = acc.proxy_url.clone().unwrap_or_default();
       let p_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      #[cfg(windows)]
+      #[cfg(all(desktop, not(target_os = "macos")))]
       let win_ok = self
-        .read_windows_cookies_for_url(&app, &locked, &key, meta_url.clone())
+        .read_data_dir_cookies_for_url(&app, &locked, &key, meta_url.clone())
         .await
         .is_ok_and(|(hdr, _)| !hdr.trim().is_empty());
-      #[cfg(not(windows))]
+      #[cfg(target_os = "macos")]
       let win_ok = true;
       (proxy_str, p_dir, win_ok)
     };
@@ -13816,13 +13815,13 @@ impl SessionManager {
         return;
       }
     }
-    #[cfg(windows)]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     {
       if !has_win_cookies {
         return;
       }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let _ = has_win_cookies;
 
     let Ok(proxy) = platform::parse_account_proxy(&proxy_raw) else {
@@ -13865,9 +13864,9 @@ impl SessionManager {
     {
       builder = builder.data_directory(profile_dir.clone());
     }
-    #[cfg(windows)]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     {
-      let Ok(b) = platform::with_windows_account_proxy(
+      let Ok(b) = platform::with_desktop_account_proxy(
         builder,
         proxy.as_ref(),
         &app.config().identifier,
@@ -14511,13 +14510,13 @@ impl SessionManager {
     const COOKIE_CHECK_COOLDOWN_MS: u64 = 10 * 60 * 1000;
     let now = now_ms();
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(desktop))]
     {
       let _ = (app, key, force, now, COOKIE_CHECK_COOLDOWN_MS);
       return;
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(desktop)]
     {
       let url_opt = {
         let locked = self.inner.lock().await;
@@ -14552,7 +14551,7 @@ impl SessionManager {
         #[cfg(target_os = "macos")]
         let platform_target = Uuid::parse_str(&key.uuid).ok().map(|uuid| (url, uuid));
 
-        #[cfg(windows)]
+        #[cfg(all(desktop, not(target_os = "macos")))]
         let platform_target = locked
           .warm_pool
           .get(&key)
@@ -14571,8 +14570,8 @@ impl SessionManager {
         .await
         .map(|(_, summary)| summary);
 
-      #[cfg(windows)]
-      let summary_res = Self::read_windows_webview_cookies(handle, url)
+      #[cfg(all(desktop, not(target_os = "macos")))]
+      let summary_res = Self::read_data_dir_webview_cookies(handle, url)
         .await
         .map(|(_, summary)| summary);
 
@@ -17565,7 +17564,7 @@ impl SessionManager {
           }
         }
       }
-      #[cfg(windows)]
+      #[cfg(all(desktop, not(target_os = "macos")))]
       {
         if member_key.provider_id.is_cue() {
           let Some(spec) = resolve_provider(&member_key.provider_id) else {
@@ -17574,7 +17573,7 @@ impl SessionManager {
           let urls = Self::collect_provider_cookie_urls(&spec);
           let locked = self.inner.lock().await;
           let res = self
-            .read_windows_cookie_specs_for_hosts(
+            .read_data_dir_cookie_specs_for_hosts(
               app,
               &locked,
               member_key,
@@ -17594,7 +17593,7 @@ impl SessionManager {
           }
         } else {
           let locked = self.inner.lock().await;
-          let res = self.read_windows_cookies_for_url(app, &locked, member_key, url).await;
+          let res = self.read_data_dir_cookies_for_url(app, &locked, member_key, url).await;
           drop(locked);
           match res {
             Ok((h, _)) => h,
@@ -17627,10 +17626,6 @@ impl SessionManager {
             .join("; "),
           Err(_) => return None,
         }
-      }
-      #[cfg(not(any(target_os = "macos", windows, mobile)))]
-      {
-        return None;
       }
     };
 
@@ -17895,9 +17890,16 @@ impl SessionManager {
             .map(|(h, _)| h)
             .unwrap_or_default()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(desktop, not(target_os = "macos")))]
         {
-          String::new()
+          let k = AccountKey {
+            provider_id: pid.clone(),
+            uuid: uuid.clone(),
+          };
+          let locked = self.inner.lock().await;
+          let res = self.read_data_dir_cookies_for_url(app, &locked, &k, url).await;
+          drop(locked);
+          res.map(|(h, _)| h).unwrap_or_default()
         }
       };
       eprintln!(

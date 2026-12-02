@@ -1516,7 +1516,12 @@ function renderUpdateModal(): string {
 }
 
 function supportsAccountProxy(platform: ManagerSnapshot["platform"]): boolean {
-  return platform === "macos" || platform === "windows" || platform === "ios";
+  return (
+    platform === "macos" ||
+    platform === "windows" ||
+    platform === "linux" ||
+    platform === "ios"
+  );
 }
 
 function formatGroupPickerHint(
@@ -3710,6 +3715,7 @@ function renderNativeDirectStageCard(
   const supportsNativeSheet =
     state.platform === "macos" ||
     state.platform === "windows" ||
+    state.platform === "linux" ||
     state.platform === "ios";
   const isAuthed = acc.authState === "authenticated";
   const cookieInfo = formatCookieExpiry(acc);

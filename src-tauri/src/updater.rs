@@ -113,7 +113,7 @@ struct GithubRelease {
   assets: Vec<GithubAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GithubAsset {
   name: String,
   browser_download_url: String,
@@ -218,6 +218,7 @@ fn default_filename_for_platform(version: &str, url: &str) -> String {
   match crate::platform::current_platform_name() {
     "macos" => format!("account-manager-{ver}-macos.app.tar.gz"),
     "windows" => format!("account-manager-{ver}-windows-setup.exe"),
+    "linux" => format!("account-manager-{ver}-linux-x64.AppImage"),
     "android" => format!("account-manager-{ver}-android.apk"),
     "ios" => "account-manager-ios-unsigned.ipa".to_string(),
     _ => format!("account-manager-{ver}.bin"),
@@ -241,6 +242,14 @@ fn select_github_asset<'a>(assets: &'a [GithubAsset], platform: &str) -> Option<
         assets
           .iter()
           .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+      }),
+    "linux" => assets
+      .iter()
+      .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
+      .or_else(|| {
+        assets
+          .iter()
+          .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
       }),
     "android" => assets
       .iter()
@@ -903,7 +912,18 @@ pub async fn download_and_install_update(
       }
     }
 
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    #[cfg(target_os = "linux")]
+    {
+      match install_linux_update(app, &dest_path, downloaded).await {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+          emit_progress(app, "error", downloaded, Some(downloaded), None, &err);
+          Err(err)
+        }
+      }
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(windows), not(target_os = "linux")))]
     {
       open::that_detached(&dest_path).map_err(|e| format!("打开更新文件失败: {e}"))?;
       let msg = "已下载更新包并打开文件";
@@ -914,6 +934,145 @@ pub async fn download_and_install_update(
       })
     }
   }
+}
+
+#[cfg(target_os = "linux")]
+async fn install_linux_update(
+  app: &AppHandle,
+  dest_path: &std::path::Path,
+  downloaded: u64,
+) -> Result<InstallUpdateOutcome, String> {
+  use std::os::unix::fs::PermissionsExt;
+
+  let lower_name = dest_path
+    .file_name()
+    .and_then(|n| n.to_str())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+
+  if lower_name.ends_with(".appimage") {
+    let mut perms = std::fs::metadata(dest_path)
+      .map_err(|e| format!("读取更新文件权限失败: {e}"))?
+      .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(dest_path, perms)
+      .map_err(|e| format!("设置 AppImage 执行权限失败: {e}"))?;
+
+    if let Some(current_appimage) = std::env::var_os("APPIMAGE")
+      .filter(|v| !v.is_empty())
+      .map(std::path::PathBuf::from)
+    {
+      let can_replace = current_appimage
+        .parent()
+        .map(|parent| {
+          let probe = parent.join(format!(".maam-write-probe-{}", std::process::id()));
+          match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+          {
+            Ok(_) => {
+              let _ = std::fs::remove_file(&probe);
+              true
+            }
+            Err(_) => false,
+          }
+        })
+        .unwrap_or(false);
+
+      if can_replace {
+        emit_progress(
+          app,
+          "installing",
+          downloaded,
+          Some(downloaded),
+          Some(100),
+          "正在替换 AppImage 并准备重启...",
+        );
+
+        let swap_script = r#"pid="$1"
+src_file="$2"
+dst_file="$3"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+backup="${dst_file}.maam-backup.$$"
+rm -f "$backup" 2>/dev/null || true
+if [ -e "$dst_file" ]; then
+  mv "$dst_file" "$backup" || exit 1
+fi
+if mv "$src_file" "$dst_file" 2>/dev/null || cp "$src_file" "$dst_file"; then
+  rm -f "$backup" "$src_file" 2>/dev/null || true
+  chmod +x "$dst_file"
+  nohup "$dst_file" >/dev/null 2>&1 &
+else
+  if [ -e "$backup" ] && [ ! -e "$dst_file" ]; then
+    mv "$backup" "$dst_file" 2>/dev/null || true
+  fi
+  exit 1
+fi"#;
+
+        std::process::Command::new("/bin/sh")
+          .arg("-c")
+          .arg(swap_script)
+          .arg("_")
+          .arg(std::process::id().to_string())
+          .arg(dest_path)
+          .arg(&current_appimage)
+          .stdin(std::process::Stdio::null())
+          .stdout(std::process::Stdio::null())
+          .stderr(std::process::Stdio::null())
+          .spawn()
+          .map_err(|e| format!("启动 AppImage 替换进程失败: {e}"))?;
+
+        let msg = "更新已就绪，正在重启应用...";
+        emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
+
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+          tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+          app_clone.exit(0);
+        });
+
+        return Ok(InstallUpdateOutcome {
+          status: "restarting".to_string(),
+          message: msg.to_string(),
+        });
+      }
+    }
+
+    if let Some(parent) = dest_path.parent() {
+      let _ = open::that_detached(parent);
+    }
+    let msg = "已下载新版 AppImage（含执行权限），请打开下载目录替换并运行";
+    emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
+    return Ok(InstallUpdateOutcome {
+      status: "installer_launched".to_string(),
+      message: msg.to_string(),
+    });
+  }
+
+  let target_to_open = if lower_name.ends_with(".deb") {
+    dest_path.to_path_buf()
+  } else {
+    dest_path
+      .parent()
+      .map(|p| p.to_path_buf())
+      .unwrap_or_else(|| dest_path.to_path_buf())
+  };
+  open::that_detached(&target_to_open).map_err(|e| format!("打开更新文件失败: {e}"))?;
+  let msg = if lower_name.ends_with(".deb") {
+    "已下载 .deb 更新包并拉起安装器，请按提示完成覆盖安装"
+  } else {
+    "已下载更新包并打开文件"
+  };
+  emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
+  Ok(InstallUpdateOutcome {
+    status: "installer_launched".to_string(),
+    message: msg.to_string(),
+  })
 }
 
 pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), String> {
@@ -931,5 +1090,34 @@ pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), Str
   #[cfg(mobile)]
   {
     crate::platform::mobile::open_external_url(app, parsed.as_str()).await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn select_github_asset_prefers_appimage_then_deb_on_linux() {
+    let assets = vec![
+      GithubAsset {
+        name: "account-manager-linux-x64.deb".to_string(),
+        browser_download_url: "https://github.com/example/repo/releases/download/v0.3.1/a.deb".to_string(),
+        size: 100,
+        digest: None,
+      },
+      GithubAsset {
+        name: "account-manager-linux-x64.AppImage".to_string(),
+        browser_download_url: "https://github.com/example/repo/releases/download/v0.3.1/a.AppImage".to_string(),
+        size: 200,
+        digest: None,
+      },
+    ];
+    let picked = select_github_asset(&assets, "linux").expect("linux asset");
+    assert_eq!(picked.name, "account-manager-linux-x64.AppImage");
+
+    let deb_only = vec![assets[0].clone()];
+    let picked_deb = select_github_asset(&deb_only, "linux").expect("linux deb fallback");
+    assert_eq!(picked_deb.name, "account-manager-linux-x64.deb");
   }
 }

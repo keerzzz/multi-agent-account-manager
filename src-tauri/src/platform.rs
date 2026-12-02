@@ -1085,11 +1085,151 @@ pub fn verify_desktop_profile_binding(
     }
   }
 
-  #[cfg(all(not(target_os = "macos"), not(windows)))]
+  #[cfg(target_os = "linux")]
+  {
+    let _ = expected_uuid;
+    let expected_owned = expected_dir.to_path_buf();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let res = webview.with_webview(move |platform_wv| {
+      use webkit2gtk::{WebViewExt, WebsiteDataManagerExt};
+
+      let view = platform_wv.inner();
+      let check = match view.website_data_manager().and_then(|mgr| mgr.base_data_directory()) {
+        Some(actual) => {
+          let actual_path = Path::new(actual.as_str());
+          let matches = actual_path == expected_owned
+            || (actual_path.exists()
+              && expected_owned.exists()
+              && std::fs::canonicalize(actual_path).ok()
+                == std::fs::canonicalize(&expected_owned).ok());
+          if matches {
+            Ok(())
+          } else {
+            Err(format!(
+              "Linux WebKitGTK 数据目录不匹配（期望 {}，实际 {}），已阻止加载以防串号",
+              expected_owned.display(),
+              actual
+            ))
+          }
+        }
+        None => Err("Linux WebKitGTK 未绑定独立数据目录，已阻止加载以防串号".to_string()),
+      };
+      let _ = tx.send(check);
+    });
+
+    async move {
+      res.map_err(|e| format!("访问 Linux WebKitGTK 失败: {e}"))?;
+      rx.await
+        .map_err(|_| "核对 Linux WebKitGTK 数据目录中断".to_string())?
+    }
+  }
+
+  #[cfg(all(not(target_os = "macos"), not(windows), not(target_os = "linux")))]
   {
     let _ = (webview, expected_uuid, expected_dir);
     async move { Ok(()) }
   }
+}
+
+#[cfg(all(desktop, not(target_os = "macos")))]
+pub fn with_desktop_account_proxy<R: tauri::Runtime>(
+  builder: tauri::webview::WebviewBuilder<R>,
+  proxy_url: Option<&url::Url>,
+  app_identifier: &str,
+) -> Result<tauri::webview::WebviewBuilder<R>, String> {
+  #[cfg(windows)]
+  {
+    with_windows_account_proxy(builder, proxy_url, app_identifier)
+  }
+  #[cfg(target_os = "linux")]
+  {
+    let _ = app_identifier;
+    with_linux_account_proxy(builder, proxy_url)
+  }
+  #[cfg(all(not(windows), not(target_os = "linux")))]
+  {
+    let _ = (proxy_url, app_identifier);
+    Ok(builder)
+  }
+}
+
+#[cfg(target_os = "linux")]
+pub fn with_linux_account_proxy<R: tauri::Runtime>(
+  builder: tauri::webview::WebviewBuilder<R>,
+  proxy_url: Option<&url::Url>,
+) -> Result<tauri::webview::WebviewBuilder<R>, String> {
+  if let Some(upstream) = proxy_url {
+    let local_url = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+    Ok(builder.proxy_url(local_url))
+  } else {
+    Ok(builder)
+  }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn configure_linux_proxy(
+  webview: &tauri::Webview,
+  proxy_url: Option<url::Url>,
+) -> Result<(), String> {
+  use webkit2gtk::{NetworkProxyMode, NetworkProxySettings, WebViewExt, WebsiteDataManagerExt};
+
+  let resolved_proxy = proxy_url
+    .as_ref()
+    .map(crate::proxy_bridge::resolve_local_http_proxy)
+    .transpose()?;
+  let (sender, receiver) = tokio::sync::oneshot::channel();
+  webview
+    .with_webview(move |platform_view| {
+      let view = platform_view.inner();
+      let result = match view.website_data_manager() {
+        Some(mgr) => {
+          if let Some(local_url) = resolved_proxy {
+            let mut settings = NetworkProxySettings::new(Some(local_url.as_str()), &[]);
+            mgr.set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
+          } else {
+            mgr.set_network_proxy_settings(NetworkProxyMode::Default, None);
+          }
+          Ok(())
+        }
+        None => Err("获取 Linux WebKitGTK 数据管理器失败".to_string()),
+      };
+      let _ = sender.send(result);
+    })
+    .map_err(|err| format!("访问 Linux WebKitGTK 失败: {err}"))?;
+  receiver
+    .await
+    .map_err(|_| "Linux 账号代理配置中断".to_string())?
+}
+
+#[cfg(target_os = "linux")]
+fn should_fail_linux_navigation(err: &webkit2gtk::glib::Error) -> bool {
+  !err.matches(webkit2gtk::NetworkError::Cancelled)
+    && !err.matches(webkit2gtk::PolicyError::FrameLoadInterruptedByPolicyChange)
+}
+
+#[cfg(target_os = "linux")]
+pub async fn on_linux_navigation_failed(
+  webview: &tauri::Webview,
+  on_failed: impl Fn() + Send + 'static,
+) -> Result<(), String> {
+  use webkit2gtk::WebViewExt;
+
+  let (sender, receiver) = tokio::sync::oneshot::channel();
+  webview
+    .with_webview(move |platform_view| {
+      let view = platform_view.inner();
+      view.connect_load_failed(move |_wv, _event, _uri, err| {
+        if should_fail_linux_navigation(err) {
+          on_failed();
+        }
+        false
+      });
+      let _ = sender.send(Ok::<(), String>(()));
+    })
+    .map_err(|err| format!("访问 Linux WebKitGTK 失败: {err}"))?;
+  receiver
+    .await
+    .map_err(|_| "注册 Linux WebKitGTK 导航失败回调中断".to_string())?
 }
 
 #[cfg(windows)]
@@ -1663,7 +1803,7 @@ pub async fn read_macos_cookie_specs_for_hosts(
   receiver.await.map_err(|_| "读取账号 Cookie 中断".to_string())?
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(desktop)]
 pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> Result<(), String> {
   #[cfg(target_os = "macos")]
   use arboard::SetExtApple;
@@ -1676,13 +1816,53 @@ pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> R
   let (sender, receiver) = tokio::sync::oneshot::channel();
   app
     .run_on_main_thread(move || {
-      let result = arboard::Clipboard::new().and_then(|mut clipboard| {
-        let text = clipboard.set().exclude_from_history();
-        #[cfg(windows)]
-        let text = text.exclude_from_cloud().exclude_from_monitoring();
-        text.text(header)
-      });
-      let _ = sender.send(result.map_err(|_| "无法写入系统剪贴板，请重试".to_string()));
+      #[cfg(any(target_os = "macos", windows))]
+      let res = arboard::Clipboard::new()
+        .and_then(|mut clipboard| {
+          let text = clipboard.set().exclude_from_history();
+          #[cfg(windows)]
+          let text = text.exclude_from_cloud().exclude_from_monitoring();
+          text.text(header)
+        })
+        .map_err(|_| "无法写入系统剪贴板，请重试".to_string());
+
+      #[cfg(not(any(target_os = "macos", windows)))]
+      let res = {
+        let mut ok = arboard::Clipboard::new()
+          .and_then(|mut clipboard| clipboard.set_text(header.clone()))
+          .is_ok();
+        if !ok {
+          for (cmd, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--input"][..]),
+          ] {
+            if let Ok(mut child) = std::process::Command::new(cmd)
+              .args(args)
+              .stdin(std::process::Stdio::piped())
+              .stdout(std::process::Stdio::null())
+              .stderr(std::process::Stdio::null())
+              .spawn()
+            {
+              use std::io::Write;
+              if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(header.as_bytes());
+              }
+              if child.wait().is_ok_and(|s| s.success()) {
+                ok = true;
+                break;
+              }
+            }
+          }
+        }
+        if ok {
+          Ok(())
+        } else {
+          Err("无法写入系统剪贴板，请确认已安装 X11/Wayland 剪贴板工具".to_string())
+        }
+      };
+
+      let _ = sender.send(res);
     })
     .map_err(|_| "无法写入系统剪贴板，请重试".to_string())?;
   receiver.await.map_err(|_| "写入系统剪贴板中断".to_string())?
@@ -2473,7 +2653,7 @@ fn cue_callback_pid_file(app_data_dir: &Path) -> std::path::PathBuf {
   app_data_dir.join("cue-callback-pid")
 }
 
-#[cfg(desktop)]
+#[cfg(target_os = "macos")]
 fn cue_callback_app_file(app_data_dir: &Path) -> std::path::PathBuf {
   app_data_dir.join("cue-callback-app")
 }
@@ -2689,7 +2869,47 @@ fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), Str
   Ok(())
 }
 
-#[cfg(all(desktop, not(any(target_os = "macos", windows))))]
+#[cfg(target_os = "linux")]
+fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
+  let exe_path = std::env::var_os("APPIMAGE")
+    .filter(|v| !v.is_empty())
+    .map(std::path::PathBuf::from)
+    .or_else(|| std::env::current_exe().ok())
+    .ok_or_else(|| "无法定位当前程序路径".to_string())?;
+
+  let data_home = std::env::var_os("XDG_DATA_HOME")
+    .filter(|v| !v.is_empty())
+    .map(std::path::PathBuf::from)
+    .or_else(|| {
+      std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
+    })
+    .ok_or_else(|| "无法确定 XDG 数据目录".to_string())?;
+
+  let apps_dir = data_home.join("applications");
+  std::fs::create_dir_all(&apps_dir)
+    .map_err(|e| format!("创建桌面协议目录失败: {e}"))?;
+
+  let desktop_name = "com.ldjx.accountmanager-cuedev.desktop";
+  let desktop_path = apps_dir.join(desktop_name);
+  let escaped_exe = exe_path.to_string_lossy().replace('"', "\\\"");
+  let desktop_entry = format!(
+    "[Desktop Entry]\nType=Application\nName=叠号 Cue Callback\nExec=\"{escaped_exe}\" --cue-callback %u\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/cuedev;x-scheme-handler/cue;\n"
+  );
+  std::fs::write(&desktop_path, desktop_entry)
+    .map_err(|e| format!("写入 cuedev:// 桌面入口失败: {e}"))?;
+
+  for scheme in ["x-scheme-handler/cuedev", "x-scheme-handler/cue"] {
+    let _ = std::process::Command::new("xdg-mime")
+      .args(["default", desktop_name, scheme])
+      .status();
+  }
+  let _ = std::process::Command::new("update-desktop-database")
+    .arg(&apps_dir)
+    .status();
+  Ok(())
+}
+
+#[cfg(all(desktop, not(any(target_os = "macos", windows, target_os = "linux"))))]
 fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
   Err("当前桌面环境暂不支持自动回调，请点击「仅打开系统浏览器」后粘贴凭据".to_string())
 }
