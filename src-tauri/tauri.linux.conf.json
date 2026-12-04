@@ -1,3 +1,6 @@
 {
-  "productName": "multi-agent-account-manager"
+  "productName": "multi-agent-account-manager",
+  "bundle": {
+    "externalBin": ["binaries/sing-box"]
+  }
 }

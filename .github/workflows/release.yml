@@ -78,10 +78,17 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
       - run: npm ci
-      - run: npm run tauri -- build ${{ matrix.build }} --ci
+      - name: Fetch sing-box sidecar binaries
+        run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
+      - name: Build desktop bundle (Linux)
+        if: matrix.name == 'Linux'
+        run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.linux.conf.json --ci
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
+      - name: Build desktop bundle (macOS / Windows)
+        if: matrix.name != 'Linux'
+        run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'
         run: |
@@ -157,11 +164,34 @@ jobs:
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         run: |
-          npm run tauri -- android build --debug --apk --ci
+          ok=0
+          for attempt in 1 2 3; do
+            if npm run tauri -- android build --debug --apk --ci; then
+              ok=1
+              break
+            fi
+            echo "Android debug APK build failed on attempt $attempt, retrying..." >&2
+            sleep 20
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
           cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk "$RUNNER_TEMP/account-manager-debug.apk"
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
-        run: npm run tauri -- android build --apk --ci
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if npm run tauri -- android build --apk --ci; then
+              ok=1
+              break
+            fi
+            echo "Android release APK build failed on attempt $attempt, retrying..." >&2
+            sleep 20
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
       - name: Sign release APK
         if: env.APK_VARIANT == 'release'
         env:
@@ -194,7 +224,7 @@ jobs:
     timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
-      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     steps:
       - uses: actions/checkout@v7
         with:

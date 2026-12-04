@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.provider.Settings
+import androidx.browser.customtabs.CustomTabsClient
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
@@ -27,8 +29,21 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
+
+internal object AccountSessionLanguage {
+    @Volatile
+    var english = Locale.getDefault().language != "zh"
+
+    fun text(chinese: String, english: String): String = if (this.english) english else chinese
+}
+
+@InvokeArg
+class UiLanguageArgs {
+    var english: Boolean = false
+}
 
 @InvokeArg
 class SubscribeEventsArgs {
@@ -137,6 +152,12 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var lastDownloadedPath: String? = null
+
+    @Command
+    fun setUiLanguage(invoke: Invoke) {
+        AccountSessionLanguage.english = invoke.parseArgs(UiLanguageArgs::class.java).english
+        invoke.resolve(JSObject())
+    }
 
     @Command
     fun subscribeEvents(invoke: Invoke) {
@@ -477,6 +498,43 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.resolve(JSObject())
             } catch (t: Throwable) {
                 invoke.reject(t.message ?: "无法调用系统浏览器打开链接")
+            }
+        }
+    }
+
+    @Command
+    fun openAuthTab(invoke: Invoke) {
+        val args = invoke.parseArgs(OpenExternalUrlArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                val uri = Uri.parse(args.url)
+                val scheme = uri.scheme?.lowercase() ?: ""
+                if (scheme != "http" && scheme != "https") {
+                    invoke.reject("仅允许打开 http/https 授权链接")
+                    return@runOnUiThread
+                }
+                val customTabPkg = runCatching {
+                    CustomTabsClient.getPackageName(activity, null)
+                }.getOrNull()
+                val customTabsIntent = CustomTabsIntent.Builder()
+                    .setShowTitle(true)
+                    .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                    .setInstantAppsEnabled(false)
+                    .build()
+                if (!customTabPkg.isNullOrBlank()) {
+                    customTabsIntent.intent.`package` = customTabPkg
+                }
+                try {
+                    customTabsIntent.launchUrl(activity, uri)
+                } catch (_: Throwable) {
+                    val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                    }
+                    activity.startActivity(fallback)
+                }
+                invoke.resolve(JSObject())
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "无法打开授权弹窗")
             }
         }
     }

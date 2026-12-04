@@ -1687,14 +1687,12 @@ fn evaluate_hark_poll_state_inner(
   None
 }
 
-#[cfg(any(desktop, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarkPkceStart {
   pub verifier: String,
   pub nonce: String,
 }
 
-#[cfg(any(desktop, test))]
 #[derive(Debug, Clone)]
 pub struct HarkSocialOAuthStart {
   pub browser_url: String,
@@ -1702,7 +1700,6 @@ pub struct HarkSocialOAuthStart {
   pub pkce: HarkPkceStart,
 }
 
-#[cfg(any(desktop, test))]
 pub fn generate_hark_pkce() -> HarkPkceStart {
   use base64::Engine as _;
   use rand::RngCore as _;
@@ -1719,7 +1716,6 @@ pub fn generate_hark_pkce() -> HarkPkceStart {
   }
 }
 
-#[cfg(any(desktop, test))]
 pub fn build_hark_callback_url(nonce: &str, loopback_port: Option<u16>) -> Result<String, String> {
   let mut cb = url::Url::parse("hark-desktop://sign-in")
     .map_err(|e| format!("构造 Hark 回调地址失败: {e}"))?;
@@ -1733,7 +1729,6 @@ pub fn build_hark_callback_url(nonce: &str, loopback_port: Option<u16>) -> Resul
   Ok(cb.to_string())
 }
 
-#[cfg(any(desktop, test))]
 pub fn build_hark_expo_proxy_url(auth_url: &str, region: Option<&str>) -> Result<String, String> {
   let mut proxy = url::Url::parse("https://app.hark.com/api/auth/expo-authorization-proxy")
     .map_err(|e| format!("构造 Hark 授权代理地址失败: {e}"))?;
@@ -1787,14 +1782,43 @@ pub fn parse_hark_oauth_start_response(
   Ok((browser_url, region))
 }
 
-#[cfg(any(desktop, test))]
+#[cfg(any(mobile, test))]
+pub fn parse_hark_callback_url(callback_url: &str) -> Option<crate::platform::HarkOAuthCallbackPayload> {
+  let parsed = url::Url::parse(callback_url.trim()).ok()?;
+  if !parsed.scheme().eq_ignore_ascii_case("hark-desktop") {
+    return None;
+  }
+  let mut payload = crate::platform::HarkOAuthCallbackPayload::default();
+  for (k, v) in parsed.query_pairs() {
+    let val = v.trim();
+    if val.is_empty() {
+      continue;
+    }
+    match k.as_ref() {
+      "nonce" => payload.nonce = Some(val.to_string()),
+      "code" => payload.code = Some(val.to_string()),
+      "region" | "hark_region" => payload.region = Some(val.to_string()),
+      "cookie" => payload.cookie = Some(val.to_string()),
+      "error" | "error_description" if payload.error.is_none() => {
+        payload.error = Some(val.to_string())
+      }
+      _ => {}
+    }
+  }
+  if payload.code.is_none() && payload.cookie.is_none() && payload.error.is_none() {
+    return None;
+  }
+  Some(payload)
+}
+
+#[cfg(any(desktop, target_os = "android", test))]
 pub async fn start_hark_desktop_oauth(
   proxy_url: Option<&url::Url>,
   provider: &str,
-  loopback_port: u16,
+  loopback_port: Option<u16>,
 ) -> Result<HarkSocialOAuthStart, String> {
   let pkce = generate_hark_pkce();
-  let cb = build_hark_callback_url(&pkce.nonce, Some(loopback_port))?;
+  let cb = build_hark_callback_url(&pkce.nonce, loopback_port)?;
   let client = build_protocol_http_client(proxy_url, 20)?;
   let provider_clean = match provider.trim().to_ascii_lowercase().as_str() {
     "apple" => "apple",
@@ -1845,7 +1869,6 @@ pub async fn start_hark_desktop_oauth(
   })
 }
 
-#[cfg(any(desktop, test))]
 fn push_set_cookie_string(raw_line: &str, out: &mut Vec<Value>, now_secs: i64) {
   let trimmed = raw_line.trim();
   if trimmed.is_empty() {
@@ -1928,7 +1951,6 @@ fn push_set_cookie_string(raw_line: &str, out: &mut Vec<Value>, now_secs: i64) {
   out.push(obj);
 }
 
-#[cfg(any(desktop, test))]
 pub fn serialize_hark_redeemed_cookies(
   set_cookies: &[String],
   body_json: Option<&Value>,
@@ -1976,8 +1998,6 @@ pub fn parse_hark_oauth_redeem_error(status_u16: u16, text: &str) -> Option<Stri
     .unwrap_or_else(|| format!("HTTP {status_u16}"));
   Some(format!("Hark 授权兑换被拒绝: {msg}"))
 }
-
-#[cfg(any(desktop, test))]
 pub async fn redeem_hark_desktop_code(
   proxy_url: Option<&url::Url>,
   code: &str,
