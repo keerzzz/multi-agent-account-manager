@@ -1748,6 +1748,46 @@ pub fn build_hark_expo_proxy_url(auth_url: &str, region: Option<&str>) -> Result
 }
 
 #[cfg(any(desktop, test))]
+pub fn parse_hark_oauth_start_response(
+  status_u16: u16,
+  retry_after_secs: Option<u64>,
+  header_region: Option<&str>,
+  text: &str,
+) -> Result<(String, Option<String>), String> {
+  if !(200..300).contains(&status_u16) {
+    if status_u16 == 429 {
+      let wait_hint = match retry_after_secs {
+        Some(s) if s >= 60 => format!("，约需等待 {} 分钟，或更换该账号代理节点后重试", (s + 59) / 60),
+        Some(s) => format!("，约需等待 {s} 秒，或更换该账号代理节点后重试"),
+        None => "，请稍后或更换该账号代理节点后重试".to_string(),
+      };
+      return Err(format!("Hark 接口触发临时限流（HTTP 429{wait_hint}）"));
+    }
+    let msg = serde_json::from_str::<Value>(text)
+      .ok()
+      .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(ToString::to_string))
+      .unwrap_or_else(|| format!("HTTP {status_u16}"));
+    return Err(format!("Hark OAuth 启动失败: {msg}"));
+  }
+
+  let parsed: Value =
+    serde_json::from_str(text).map_err(|_| "Hark OAuth 启动响应格式异常".to_string())?;
+  let auth_url = parsed
+    .get("url")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| "Hark OAuth 响应缺少授权地址".to_string())?;
+  let region = header_region
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string)
+    .or_else(|| Some("us".to_string()));
+  let browser_url = build_hark_expo_proxy_url(auth_url, region.as_deref())?;
+  Ok((browser_url, region))
+}
+
+#[cfg(any(desktop, test))]
 pub async fn start_hark_desktop_oauth(
   proxy_url: Option<&url::Url>,
   provider: &str,
@@ -1792,32 +1832,12 @@ pub async fn start_hark_desktop_oauth(
     .text()
     .await
     .map_err(|e| format!("读取 Hark OAuth 启动响应失败: {e}"))?;
-  if !status.is_success() {
-    if status.as_u16() == 429 {
-      let wait_hint = match retry_after_secs {
-        Some(s) if s >= 60 => format!("，约需等待 {} 分钟，或更换该账号代理节点后重试", (s + 59) / 60),
-        Some(s) => format!("，约需等待 {s} 秒，或更换该账号代理节点后重试"),
-        None => "，请稍后或更换该账号代理节点后重试".to_string(),
-      };
-      return Err(format!("Hark 接口触发临时限流（HTTP 429{wait_hint}）"));
-    }
-    let msg = serde_json::from_str::<Value>(&text)
-      .ok()
-      .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(ToString::to_string))
-      .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-    return Err(format!("Hark OAuth 启动失败: {msg}"));
-  }
-
-  let parsed: Value =
-    serde_json::from_str(&text).map_err(|_| "Hark OAuth 启动响应格式异常".to_string())?;
-  let auth_url = parsed
-    .get("url")
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .ok_or_else(|| "Hark OAuth 响应缺少授权地址".to_string())?;
-  let region = header_region.or_else(|| Some("us".to_string()));
-  let browser_url = build_hark_expo_proxy_url(auth_url, region.as_deref())?;
+  let (browser_url, region) = parse_hark_oauth_start_response(
+    status.as_u16(),
+    retry_after_secs,
+    header_region.as_deref(),
+    &text,
+  )?;
   Ok(HarkSocialOAuthStart {
     browser_url,
     region,
@@ -1944,6 +1964,20 @@ pub fn serialize_hark_redeemed_cookies(
 }
 
 #[cfg(any(desktop, test))]
+pub fn parse_hark_oauth_redeem_error(status_u16: u16, text: &str) -> Option<String> {
+  if (200..300).contains(&status_u16) {
+    return None;
+  }
+  let body_json = serde_json::from_str::<Value>(text).ok();
+  let msg = body_json
+    .as_ref()
+    .and_then(|v| v.get("message").or_else(|| v.get("code")).and_then(|m| m.as_str()))
+    .map(ToString::to_string)
+    .unwrap_or_else(|| format!("HTTP {status_u16}"));
+  Some(format!("Hark 授权兑换被拒绝: {msg}"))
+}
+
+#[cfg(any(desktop, test))]
 pub async fn redeem_hark_desktop_code(
   proxy_url: Option<&url::Url>,
   code: &str,
@@ -1985,16 +2019,10 @@ pub async fn redeem_hark_desktop_code(
     .text()
     .await
     .map_err(|e| format!("读取 Hark 兑换响应失败: {e}"))?;
-  let body_json = serde_json::from_str::<Value>(&text).ok();
-  if !status.is_success() {
-    let msg = body_json
-      .as_ref()
-      .and_then(|v| v.get("message").or_else(|| v.get("code")).and_then(|m| m.as_str()))
-      .map(ToString::to_string)
-      .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-    return Err(format!("Hark 授权兑换被拒绝: {msg}"));
+  if let Some(err_msg) = parse_hark_oauth_redeem_error(status.as_u16(), &text) {
+    return Err(err_msg);
   }
-
+  let body_json = serde_json::from_str::<Value>(&text).ok();
   let now_secs = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .map(|d| d.as_secs() as i64)

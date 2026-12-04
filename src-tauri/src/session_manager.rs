@@ -4905,6 +4905,14 @@ impl SessionManager {
       let _ = win.unminimize();
       let _ = win.show();
       let _ = win.set_focus();
+      #[cfg(target_os = "linux")]
+      if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
+        let app_inner = app.clone();
+        let mgr_inner = Arc::clone(&*mgr);
+        tauri::async_runtime::spawn(async move {
+          mgr_inner.recompute_desktop_bounds(&app_inner).await;
+        });
+      }
     }
   }
 
@@ -5554,6 +5562,98 @@ impl SessionManager {
     }
   }
 
+  #[cfg(target_os = "linux")]
+  fn apply_linux_gtk_pane_layout(
+    app: &AppHandle,
+    active_label: Option<&str>,
+    left_logical: i32,
+  ) {
+    use gtk::prelude::{BoxExt, Cast, ContainerExt, PanedExt, WidgetExt};
+
+    let Some(mgr_wv) = app.get_webview("manager") else {
+      return;
+    };
+    let split = active_label.is_some();
+    let _ = mgr_wv.with_webview(move |pwv| {
+      let widget = pwv.inner();
+      widget.set_size_request(-1, -1);
+
+      if let Some(parent) = widget.parent() {
+        if let Ok(paned) = parent.clone().downcast::<gtk::Paned>() {
+          if let Some(right_box) = paned.child2().and_then(|c| c.downcast::<gtk::Box>().ok()) {
+            if split {
+              right_box.show();
+              paned.set_position(left_logical);
+            } else {
+              right_box.hide();
+            }
+          }
+        } else if let Ok(vbox) = parent.downcast::<gtk::Box>() {
+          let paned = vbox
+            .children()
+            .into_iter()
+            .find_map(|c| {
+              let p = c.downcast::<gtk::Paned>().ok()?;
+              (p.widget_name() == "maam-linux-paned").then_some(p)
+            })
+            .unwrap_or_else(|| {
+              let p = gtk::Paned::new(gtk::Orientation::Horizontal);
+              p.set_widget_name("maam-linux-paned");
+              p.set_wide_handle(false);
+              let right_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+              right_box.set_widget_name("maam-linux-right-box");
+              vbox.pack_start(&p, true, true, 0);
+              vbox.reorder_child(&p, 0);
+              p.pack2(&right_box, true, true);
+              p.show();
+              p
+            });
+          vbox.remove(&widget);
+          paned.pack1(&widget, false, true);
+          if let Some(right_box) = paned.child2().and_then(|c| c.downcast::<gtk::Box>().ok()) {
+            if split {
+              right_box.show();
+              paned.set_position(left_logical);
+            } else {
+              right_box.hide();
+            }
+          }
+        }
+      }
+      widget.show_all();
+    });
+
+    if let Some(label) = active_label {
+      if let Some(acc_wv) = app.get_webview(label) {
+        let _ = acc_wv.with_webview(move |pwv| {
+          let widget = pwv.inner();
+          widget.set_size_request(-1, -1);
+          widget.set_hexpand(true);
+          if let Some(parent_box) = widget.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) {
+            if parent_box.widget_name() == "maam-linux-right-box" {
+              parent_box.set_child_packing(&widget, true, true, 0, gtk::PackType::Start);
+              parent_box.show();
+              if let Some(paned) = parent_box.parent().and_then(|p| p.downcast::<gtk::Paned>().ok()) {
+                paned.set_position(left_logical);
+              }
+            } else if let Some(paned) = parent_box.children().into_iter().find_map(|c| {
+              let p = c.downcast::<gtk::Paned>().ok()?;
+              (p.widget_name() == "maam-linux-paned").then_some(p)
+            }) {
+              if let Some(right_box) = paned.child2().and_then(|c| c.downcast::<gtk::Box>().ok()) {
+                parent_box.remove(&widget);
+                right_box.pack_start(&widget, true, true, 0);
+                right_box.show();
+                paned.set_position(left_logical);
+              }
+            }
+          }
+          widget.show_all();
+        });
+      }
+    }
+  }
+
   #[cfg(desktop)]
   fn apply_desktop_layout_locked(app: &AppHandle, locked: &InnerState) {
     let Some(main_win) = app.get_window("main") else {
@@ -5608,6 +5708,7 @@ impl SessionManager {
       }
     });
 
+    let hide_right_for_modal = cfg!(target_os = "linux") && locked.modal_active;
     let stage_loading_behind = cfg!(target_os = "macos")
       && active_committed_label.is_none()
       && active_loading_label.is_some()
@@ -5628,8 +5729,9 @@ impl SessionManager {
     }
 
     for entry in locked.warm_pool.values() {
-      let keep_visible = Some(&entry.webview_label) == active_committed_label.as_ref()
-        || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref());
+      let keep_visible = !hide_right_for_modal
+        && (Some(&entry.webview_label) == active_committed_label.as_ref()
+          || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref()));
       let keep_group_behind =
         group_work_behind && locked.in_flight_group_members.contains_key(&entry.account_key);
       if keep_group_behind {
@@ -5654,7 +5756,7 @@ impl SessionManager {
       }
     }
 
-    if let Some(active_label) = active_committed_label {
+    if let Some(active_label) = active_committed_label.filter(|_| !hide_right_for_modal) {
       if let Some(mgr_wv) = app.get_webview("manager") {
         let _ = mgr_wv.set_bounds(tauri::Rect {
           position: tauri::PhysicalPosition::new(0, 0).into(),
@@ -5679,11 +5781,31 @@ impl SessionManager {
           }
         }
       }
+
+      #[cfg(target_os = "linux")]
+      {
+        if right_phys <= 1 {
+          Self::apply_linux_gtk_pane_layout(app, None, 0);
+        } else {
+          let left_logical = (LEFT_PANE_WIDTH.round() as i32)
+            .min(win_w.round().max(1.0) as i32)
+            .max(1);
+          Self::apply_linux_gtk_pane_layout(app, Some(&active_label), left_logical);
+        }
+      }
     } else if let Some(mgr_wv) = app.get_webview("manager") {
       let _ = mgr_wv.set_bounds(tauri::Rect {
         position: tauri::PhysicalPosition::new(0, 0).into(),
         size: tauri::PhysicalSize::new(phys_size.width, phys_size.height).into(),
       });
+
+      #[cfg(target_os = "linux")]
+      {
+        Self::apply_linux_gtk_pane_layout(app, None, 0);
+        if locked.modal_active {
+          let _ = mgr_wv.set_focus();
+        }
+      }
 
       #[cfg(target_os = "macos")]
       {
@@ -7443,6 +7565,134 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  async fn eval_hark_webview_fetch(
+    webview: &tauri::Webview,
+    req_key: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body_json: &str,
+  ) -> Result<(u16, Option<String>, Option<u64>, String), String> {
+    let cur_url = webview
+      .url()
+      .map_err(|_| "无法读取 Hark 页面地址".to_string())?;
+    let on_hark = cur_url
+      .host_str()
+      .is_some_and(|h| crate::providers::host_matches(h, "hark.com"));
+    if !on_hark {
+      return Err("Hark 登录页尚未就绪".to_string());
+    }
+
+    let mut hdr_map = serde_json::Map::new();
+    hdr_map.insert(
+      "Content-Type".to_string(),
+      serde_json::Value::String("application/json".to_string()),
+    );
+    for (k, v) in extra_headers {
+      hdr_map.insert((*k).to_string(), serde_json::Value::String((*v).to_string()));
+    }
+    let key_lit = serde_json::to_string(req_key).unwrap_or_else(|_| "\"req\"".to_string());
+    let url_lit = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+    let hdr_lit = serde_json::Value::Object(hdr_map).to_string();
+    let body_lit = serde_json::to_string(body_json).unwrap_or_else(|_| "\"{}\"".to_string());
+
+    let start_js = format!(
+      r#"(() => {{
+        window.__maamHarkFetchMap = window.__maamHarkFetchMap || {{}};
+        window.__maamHarkFetchMap[{key_lit}] = {{ done: false }};
+        fetch({url_lit}, {{
+          method: 'POST',
+          credentials: 'include',
+          headers: {hdr_lit},
+          body: {body_lit}
+        }}).then(async (r) => {{
+          const text = await r.text();
+          window.__maamHarkFetchMap[{key_lit}] = {{
+            done: true,
+            status: r.status,
+            region: (r.headers.get('x-hark-region') || '').trim(),
+            retryAfter: (r.headers.get('retry-after') || '').trim(),
+            text
+          }};
+        }}).catch((err) => {{
+          window.__maamHarkFetchMap[{key_lit}] = {{
+            done: true,
+            error: String(err && err.message ? err.message : err)
+          }};
+        }});
+      }})()"#
+    );
+    webview
+      .eval(&start_js)
+      .map_err(|e| format!("注入 Hark 浏览器请求失败: {e}"))?;
+
+    let poll_js = format!(
+      r#"(() => {{
+        const m = window.__maamHarkFetchMap;
+        const item = m ? m[{key_lit}] : null;
+        if (!item || !item.done) return null;
+        delete m[{key_lit}];
+        return JSON.stringify(item);
+      }})()"#
+    );
+
+    for _ in 0..200 {
+      tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+      let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+      let tx_cell = Arc::new(std::sync::Mutex::new(Some(tx)));
+      let tx_inner = Arc::clone(&tx_cell);
+      if webview
+        .eval_with_callback(&poll_js, move |raw| {
+          if let Some(sender) = tx_inner.lock().unwrap().take() {
+            let _ = sender.send(raw);
+          }
+        })
+        .is_err()
+      {
+        return Err("轮询 Hark 浏览器请求失败".to_string());
+      }
+      let Ok(Ok(raw)) = tokio::time::timeout(std::time::Duration::from_millis(1200), rx).await
+      else {
+        continue;
+      };
+      if raw == "null" || raw.is_empty() {
+        continue;
+      }
+      let Ok(inner_json) = serde_json::from_str::<String>(&raw) else {
+        continue;
+      };
+      let Ok(val) = serde_json::from_str::<serde_json::Value>(&inner_json) else {
+        continue;
+      };
+      if let Some(err) = val.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        return Err(format!("浏览器内请求 Hark 接口失败: {err}"));
+      }
+      let status = val
+        .get("status")
+        .and_then(|v| v.as_u64())
+        .map(|s| s as u16)
+        .unwrap_or(0);
+      let region = val
+        .get("region")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let retry_after = val
+        .get("retryAfter")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+      let text = val
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      return Ok((status, region, retry_after, text));
+    }
+
+    Err("等待 Hark 授权接口响应超时".to_string())
+  }
+
+  #[cfg(desktop)]
   async fn handle_hark_oauth_callback(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -7470,25 +7720,88 @@ impl SessionManager {
     };
 
     if let Some(code) = payload.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-      let proxy_url = {
+      let hark_key = AccountKey {
+        provider_id: ProviderId::hark(),
+        uuid: uuid.clone(),
+      };
+      let (proxy_url, warm_wv) = {
         let locked = self.inner.lock().await;
-        locked
+        let proxy = locked
           .store
           .accounts
           .iter()
           .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-          .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+          .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten());
+        let wv = locked
+          .warm_pool
+          .get(&hark_key)
+          .and_then(|e| app.get_webview(&e.webview_label));
+        (proxy, wv)
       };
       let region = payload.region.as_deref().or(stored_region.as_deref());
-      match crate::protocol_hark::redeem_hark_desktop_code(
-        proxy_url.as_ref(),
-        code,
-        &verifier,
-        region,
-      )
-      .await
-      {
-        Ok(cookies_json) => {
+
+      enum HarkRedeemOutcome {
+        ImportedCookies(String),
+        WebViewSetCookieDirect,
+      }
+
+      let redeem_outcome = if let Some(ref wv) = warm_wv {
+        let mut redeem_url = "https://app.hark.com/api/auth/desktop-sign-in/redeem".to_string();
+        let clean_region = region.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(r) = clean_region {
+          if let Ok(mut parsed) = url::Url::parse(&redeem_url) {
+            parsed.query_pairs_mut().append_pair("hark_region", r);
+            redeem_url = parsed.to_string();
+          }
+        }
+        let body = serde_json::json!({
+          "code": code,
+          "verifier": verifier,
+          "setCookies": true,
+        })
+        .to_string();
+        let extra = clean_region
+          .map(|r| vec![("X-Hark-Region", r)])
+          .unwrap_or_default();
+        let req_id = format!("redeem_{}", self.view_counter.fetch_add(1, Ordering::SeqCst));
+        match Self::eval_hark_webview_fetch(wv, &req_id, &redeem_url, &extra, &body).await {
+          Ok((status, _, _, text)) => {
+            if let Some(err_msg) = crate::protocol_hark::parse_hark_oauth_redeem_error(status, &text) {
+              Err(err_msg)
+            } else {
+              let body_json = serde_json::from_str::<serde_json::Value>(&text).ok();
+              let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+              match crate::protocol_hark::serialize_hark_redeemed_cookies(&[], body_json.as_ref(), now_secs) {
+                Ok(cookies_json) => Ok(HarkRedeemOutcome::ImportedCookies(cookies_json)),
+                Err(_) => Ok(HarkRedeemOutcome::WebViewSetCookieDirect),
+              }
+            }
+          }
+          Err(_) => crate::protocol_hark::redeem_hark_desktop_code(
+            proxy_url.as_ref(),
+            code,
+            &verifier,
+            region,
+          )
+          .await
+          .map(HarkRedeemOutcome::ImportedCookies),
+        }
+      } else {
+        crate::protocol_hark::redeem_hark_desktop_code(
+          proxy_url.as_ref(),
+          code,
+          &verifier,
+          region,
+        )
+        .await
+        .map(HarkRedeemOutcome::ImportedCookies)
+      };
+
+      match redeem_outcome {
+        Ok(HarkRedeemOutcome::ImportedCookies(cookies_json)) => {
           {
             let mut state = self.hark_login_state.lock().unwrap();
             state.last_oauth_urls.remove(&uuid);
@@ -7508,6 +7821,30 @@ impl SessionManager {
             }
             Err(err) => self.finish_hark_oauth_error(app, &uuid, err).await,
           }
+        }
+        Ok(HarkRedeemOutcome::WebViewSetCookieDirect) => {
+          {
+            let mut state = self.hark_login_state.lock().unwrap();
+            state.last_oauth_urls.remove(&uuid);
+          }
+          let snap = {
+            let mut locked = self.inner.lock().await;
+            if locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+              locked.hark_browser_waiting_uuid = None;
+            }
+            locked.account_page_errors.remove(&hark_key);
+            locked.notice = None;
+            Self::apply_desktop_layout_locked(app, &locked);
+            Self::snapshot_from_locked(&locked)
+          };
+          if let Some(ref wv) = warm_wv {
+            if let Ok(home_url) = Url::parse("https://app.hark.com/") {
+              let _ = wv.navigate(home_url);
+            }
+          }
+          self.emit_snapshot(app, &snap);
+          self.refresh_account_cookie_expiry(app, hark_key, true).await;
+          platform::focus_main_window(app);
         }
         Err(err) => self.finish_hark_oauth_error(app, &uuid, err).await,
       }
@@ -7567,19 +7904,28 @@ impl SessionManager {
       })
       .unwrap_or_else(|| "google".to_string());
 
-    let proxy_url = {
+    let hark_key = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: uuid.to_string(),
+    };
+    let (app_data_dir, proxy_url, warm_wv) = {
       let locked = self.inner.lock().await;
-      locked
+      let proxy = locked
         .store
         .accounts
         .iter()
         .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten());
+      let wv = locked
+        .warm_pool
+        .get(&hark_key)
+        .and_then(|e| app.get_webview(&e.webview_label));
+      (locked.app_data_dir.clone(), proxy, wv)
     };
 
     let mgr_cb = Arc::clone(self);
     let app_cb = app.clone();
-    let port = match platform::ensure_hark_callback_listener(move |payload| {
+    let port = match platform::ensure_hark_callback_listener(&app_data_dir, move |payload| {
       let mgr = Arc::clone(&mgr_cb);
       let app_inner = app_cb.clone();
       async move {
@@ -7600,13 +7946,59 @@ impl SessionManager {
       }
     };
 
-    let started = match crate::protocol_hark::start_hark_desktop_oauth(
-      proxy_url.as_ref(),
-      &provider,
-      port,
-    )
-    .await
-    {
+    let started_res = if let Some(ref wv) = warm_wv {
+      let pkce = crate::protocol_hark::generate_hark_pkce();
+      match crate::protocol_hark::build_hark_callback_url(&pkce.nonce, Some(port)) {
+        Ok(cb) => {
+          let provider_clean = match provider.trim().to_ascii_lowercase().as_str() {
+            "apple" => "apple",
+            _ => "google",
+          };
+          let body = serde_json::json!({
+            "provider": provider_clean,
+            "callbackURL": cb,
+            "errorCallbackURL": cb,
+            "disableRedirect": true,
+          })
+          .to_string();
+          let req_id = format!("start_{}", self.view_counter.fetch_add(1, Ordering::SeqCst));
+          match Self::eval_hark_webview_fetch(
+            wv,
+            &req_id,
+            "https://app.hark.com/api/auth/sign-in/social",
+            &[],
+            &body,
+          )
+          .await
+          {
+            Ok((status, region_hdr, retry_after, text)) => {
+              crate::protocol_hark::parse_hark_oauth_start_response(
+                status,
+                retry_after,
+                region_hdr.as_deref(),
+                &text,
+              )
+              .map(|(browser_url, region)| crate::protocol_hark::HarkSocialOAuthStart {
+                browser_url,
+                region,
+                pkce,
+              })
+            }
+            Err(_) => crate::protocol_hark::start_hark_desktop_oauth(
+              proxy_url.as_ref(),
+              &provider,
+              port,
+            )
+            .await,
+          }
+        }
+        Err(err) => Err(err),
+      }
+    } else {
+      crate::protocol_hark::start_hark_desktop_oauth(proxy_url.as_ref(), &provider, port).await
+    };
+
+    let started = match started_res {
       Ok(s) => s,
       Err(err) => {
         let snap = {
@@ -11107,6 +11499,19 @@ impl SessionManager {
     Ok(Self::snapshot_from_locked(&locked))
   }
 
+  pub async fn collapse_active_session(
+    &self,
+    app: &AppHandle,
+  ) -> Result<ManagerSnapshot, String> {
+    let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut locked = self.inner.lock().await;
+    self.hide_foreground_slot(app, next_seq, &mut locked).await;
+    if locked.store.last_committed.take().is_some() {
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+    }
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
   pub async fn open_official_site(
     &self,
     app: &AppHandle,
@@ -12116,6 +12521,10 @@ impl SessionManager {
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
     let popup_counter = Arc::new(AtomicU64::new(1));
+    #[cfg(target_os = "linux")]
+    let popup_profile_dir = profile_dir.to_path_buf();
+    #[cfg(target_os = "linux")]
+    let popup_proxy_url = proxy_url.cloned();
 
     let alive_load = Arc::clone(&alive_flag);
     let load_gen_for_load = Arc::clone(&load_gen);
@@ -12294,6 +12703,14 @@ impl SessionManager {
       .disable_drag_drop_handler()
       .window_features(features)
       .initialization_script(LOGIN_CAPTURE_INIT_JS);
+      #[cfg(target_os = "linux")]
+      let popup_builder = {
+        let mut pb = popup_builder.data_directory(popup_profile_dir.clone());
+        if let Some(ref px) = popup_proxy_url {
+          pb = pb.proxy_url(px.clone());
+        }
+        pb
+      };
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(tz_script)
       } else {
@@ -14137,7 +14554,13 @@ impl SessionManager {
                 .await;
             });
           }
-          next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
+          next_delay_ms = Some(if tick_count < 6 {
+            950
+          } else if !has_confirmed_auth {
+            1500
+          } else {
+            6500
+          });
         } else if probe.logged_out {
           consecutive_auth_ticks = 0;
           meta_center_probed = false;
@@ -14168,7 +14591,7 @@ impl SessionManager {
               }
             }
             has_confirmed_auth = false;
-            next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
+            next_delay_ms = Some(if tick_count < 6 { 950 } else { 1500 });
           } else {
             next_delay_ms = Some(300);
           }
@@ -14183,7 +14606,13 @@ impl SessionManager {
             mgr
               .apply_page_error_state(&app, key.clone(), view_instance_id, probe.page_error)
               .await;
-            next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
+            next_delay_ms = Some(if tick_count < 6 {
+              950
+            } else if !has_confirmed_auth {
+              1500
+            } else {
+              6500
+            });
           } else {
             next_delay_ms = Some(400);
           }
@@ -14191,7 +14620,13 @@ impl SessionManager {
           consecutive_auth_ticks = 0;
           consecutive_logged_out = 0;
           consecutive_page_error = 0;
-          next_delay_ms = Some(if tick_count < 6 { 500 } else { 6500 });
+          next_delay_ms = Some(if tick_count < 6 {
+            500
+          } else if !has_confirmed_auth {
+            1500
+          } else {
+            6500
+          });
         }
       }
     });

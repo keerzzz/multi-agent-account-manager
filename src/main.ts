@@ -336,6 +336,7 @@ const ICON_EXPORT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none"
 const ICON_CONTACTS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
 const ICON_ME = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>`;
 const ICON_PLUS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+const ICON_COLLAPSE_STAGE = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/><polyline points="16 9 13 12 16 15"/></svg>`;
 const syncingMsgIds = new Set<string>();
 
 const THEME_STORAGE_KEY = "maam_theme_mode";
@@ -3200,6 +3201,10 @@ function renderMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): st
     ? `<button id="check-update-btn" class="ghost-icon-btn update-trigger-btn ${hasUpdate ? "has-update" : ""}" type="button" title="${hasUpdate ? `发现新版本 v${escapeHtml(updateState.result!.latestVersion)}` : "检查更新"}">${ICON_UPDATE}${hasUpdate ? `<span class="update-dot"></span>` : ""}</button>`
     : "";
 
+  const collapseBtn =
+    !isMobile && state.activeAccount
+      ? `<button id="collapse-stage-btn" class="ghost-icon-btn" type="button" title="收起右侧页面，返回主窗口">${ICON_COLLAPSE_STAGE}</button>`
+      : "";
   const poolCount = (state.proxyPools ?? []).length;
   const headerBtnHtml = provider.enabled
     ? `
@@ -3207,6 +3212,7 @@ function renderMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): st
       ${mobileThemeBtn}
       ${mobileSettingsBtn}
       ${mobileUpdateBtn}
+      ${collapseBtn}
       ${!isMobile ? `<button id="sync-all-btn" class="ghost-icon-btn" type="button" title="刷新已就绪账号额度">${ICON_REFRESH}</button>` : ""}
       <button id="open-site-btn" class="ghost-icon-btn" type="button" title="在浏览器中打开 ${escapeHtml(provider.shortName)} 官网">${ICON_EXTERNAL}</button>
       <button id="add-account-btn" class="icon-btn primary" type="button">+ 新增</button>
@@ -3981,6 +3987,10 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
         </div>
       </main>
     `;
+  }
+
+  if (state.activeAccount?.providerId === provider.id) {
+    return "";
   }
 
   return `
@@ -5117,7 +5127,7 @@ function render(): void {
     root.innerHTML = `
       <div class="desktop-shell">
         <aside class="service-rail">
-          <div class="rail-brand" title="叠号 · AI 助手账号切换器">
+          <div id="rail-brand-home-btn" class="rail-brand ${snapshot.activeAccount ? "clickable" : ""}" title="${snapshot.activeAccount ? "收起右侧页面，返回主窗口" : "叠号 · AI 助手账号切换器"}">
             <img src="/logos/app-logo.svg" alt="叠号" class="rail-brand-img" draggable="false" />
           </div>
           <div class="rail-divider"></div>
@@ -6936,6 +6946,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       orderedUuids,
     });
   });
+
+  const collapseActiveStage = async () => {
+    if (!state.activeAccount) return;
+    if (modal.kind !== "none") {
+      await setModal({ kind: "none" });
+    }
+    await callCommand("collapse_active_session");
+  };
+  document.querySelector("#collapse-stage-btn")?.addEventListener("click", collapseActiveStage);
+  document.querySelector("#rail-brand-home-btn")?.addEventListener("click", collapseActiveStage);
 
   const openOfficial = async () => {
     await callCommand("open_official_site", { providerId: provider.id });

@@ -2870,7 +2870,12 @@ fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), Str
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
+fn register_linux_uri_scheme_desktop(
+  desktop_name: &str,
+  app_name: &str,
+  cli_flag: &str,
+  schemes: &[&str],
+) -> Result<(), String> {
   let exe_path = std::env::var_os("APPIMAGE")
     .filter(|v| !v.is_empty())
     .map(std::path::PathBuf::from)
@@ -2889,24 +2894,49 @@ fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), Str
   std::fs::create_dir_all(&apps_dir)
     .map_err(|e| format!("创建桌面协议目录失败: {e}"))?;
 
-  let desktop_name = "com.ldjx.accountmanager-cuedev.desktop";
   let desktop_path = apps_dir.join(desktop_name);
   let escaped_exe = exe_path.to_string_lossy().replace('"', "\\\"");
+  let mime_list = schemes
+    .iter()
+    .map(|s| format!("x-scheme-handler/{s};"))
+    .collect::<Vec<_>>()
+    .join("");
   let desktop_entry = format!(
-    "[Desktop Entry]\nType=Application\nName=叠号 Cue Callback\nExec=\"{escaped_exe}\" --cue-callback %u\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/cuedev;x-scheme-handler/cue;\n"
+    "[Desktop Entry]\nType=Application\nName={app_name}\nExec=\"{escaped_exe}\" {cli_flag} %u\nTerminal=false\nNoDisplay=true\nMimeType={mime_list}\n"
   );
   std::fs::write(&desktop_path, desktop_entry)
-    .map_err(|e| format!("写入 cuedev:// 桌面入口失败: {e}"))?;
+    .map_err(|e| format!("写入桌面回调入口失败: {e}"))?;
 
-  for scheme in ["x-scheme-handler/cuedev", "x-scheme-handler/cue"] {
+  for scheme in schemes {
+    let mime = format!("x-scheme-handler/{scheme}");
     let _ = std::process::Command::new("xdg-mime")
-      .args(["default", desktop_name, scheme])
+      .args(["default", desktop_name, &mime])
       .status();
   }
   let _ = std::process::Command::new("update-desktop-database")
     .arg(&apps_dir)
     .status();
   Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
+  register_linux_uri_scheme_desktop(
+    "com.ldjx.accountmanager-cuedev.desktop",
+    "叠号 Cue Callback",
+    "--cue-callback",
+    &["cuedev", "cue"],
+  )
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_hark_callback_scheme_registered() -> Result<(), String> {
+  register_linux_uri_scheme_desktop(
+    "com.ldjx.accountmanager-hark.desktop",
+    "叠号 Hark Callback",
+    "--hark-callback",
+    &["hark-desktop"],
+  )
 }
 
 #[cfg(all(desktop, not(any(target_os = "macos", windows, target_os = "linux"))))]
@@ -3039,20 +3069,31 @@ pub fn parse_hark_callback_request(raw_http: &str) -> Option<(bool, HarkOAuthCal
 
   let mut payload = HarkOAuthCallbackPayload::default();
   if let Ok(parsed) = url::Url::parse(&format!("http://127.0.0.1{target}")) {
-    for (k, v) in parsed.query_pairs() {
+    let mut apply_pair = |k: &str, v: &str| {
       let val = v.trim();
       if val.is_empty() {
-        continue;
+        return;
       }
-      match k.as_ref() {
-        "nonce" => payload.nonce = Some(val.to_string()),
-        "code" => payload.code = Some(val.to_string()),
-        "region" | "hark_region" => payload.region = Some(val.to_string()),
-        "cookie" => payload.cookie = Some(val.to_string()),
+      match k {
+        "nonce" if payload.nonce.is_none() => payload.nonce = Some(val.to_string()),
+        "code" if payload.code.is_none() => payload.code = Some(val.to_string()),
+        "region" | "hark_region" if payload.region.is_none() => payload.region = Some(val.to_string()),
+        "cookie" if payload.cookie.is_none() => payload.cookie = Some(val.to_string()),
         "error" | "error_description" if payload.error.is_none() => {
           payload.error = Some(val.to_string())
         }
         _ => {}
+      }
+    };
+    for (k, v) in parsed.query_pairs() {
+      if k == "url" {
+        if let Ok(inner) = url::Url::parse(v.trim()) {
+          for (ik, iv) in inner.query_pairs() {
+            apply_pair(ik.as_ref(), iv.as_ref());
+          }
+        }
+      } else {
+        apply_pair(k.as_ref(), v.as_ref());
       }
     }
   }
@@ -3114,16 +3155,23 @@ pub fn parse_hark_callback_request(raw_http: &str) -> Option<(bool, HarkOAuthCal
 }
 
 #[cfg(desktop)]
-pub async fn ensure_hark_callback_listener<F, Fut>(on_callback: F) -> Result<u16, String>
+pub async fn ensure_hark_callback_listener<F, Fut>(
+  app_data_dir: &Path,
+  on_callback: F,
+) -> Result<u16, String>
 where
   F: Fn(HarkOAuthCallbackPayload) -> Fut + Send + Sync + 'static,
   Fut: std::future::Future<Output = ()> + Send + 'static,
 {
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+  let data_dir = app_data_dir.to_path_buf();
   let callback_handler = std::sync::Arc::new(on_callback);
   HARK_CALLBACK_SERVER_ONCE
     .get_or_try_init(|| async move {
+      #[cfg(target_os = "linux")]
+      let _ = ensure_hark_callback_scheme_registered();
+      let _ = std::fs::create_dir_all(&data_dir);
       let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("启动 Hark 本地回调服务失败: {e}"))?;
@@ -3131,6 +3179,7 @@ where
         .local_addr()
         .map_err(|e| format!("读取 Hark 本地回调端口失败: {e}"))?
         .port();
+      let _ = std::fs::write(data_dir.join("hark-callback-port"), port.to_string());
       tauri::async_runtime::spawn(async move {
         loop {
           let Ok((mut socket, _)) = listener.accept().await else {

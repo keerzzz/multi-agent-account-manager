@@ -426,6 +426,18 @@ async fn set_modal_active(
 }
 
 #[tauri::command]
+async fn collapse_active_session(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以收起右侧页面".to_string());
+  }
+  mgr.collapse_active_session(&app).await
+}
+
+#[tauri::command]
 async fn open_official_site(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1086,24 +1098,35 @@ fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(desktop)]
-fn try_forward_cue_callback_from_cli() -> bool {
+fn try_forward_desktop_callback_from_cli() -> bool {
   use std::io::Write;
 
   let mut args = std::env::args().skip(1);
-  let mut callback_url: Option<String> = None;
+  let mut matched: Option<(&'static str, &'static str, String)> = None;
   while let Some(arg) = args.next() {
-    if arg == "--cue-callback" {
-      callback_url = args.next();
-      break;
+    match arg.as_str() {
+      "--cue-callback" => {
+        if let Some(val) = args.next() {
+          matched = Some(("cue-callback-port", "/cue-callback", val));
+        }
+        break;
+      }
+      "--hark-callback" => {
+        if let Some(val) = args.next() {
+          matched = Some(("hark-callback-port", "/hark-callback", val));
+        }
+        break;
+      }
+      _ => {}
     }
   }
-  let Some(raw_url) = callback_url else {
+  let Some((port_file, endpoint_path, raw_url)) = matched else {
     return false;
   };
   let Some(app_data_dir) = resolve_default_app_data_dir() else {
     return true;
   };
-  let Ok(port_raw) = std::fs::read_to_string(app_data_dir.join("cue-callback-port")) else {
+  let Ok(port_raw) = std::fs::read_to_string(app_data_dir.join(port_file)) else {
     return true;
   };
   let Ok(port) = port_raw.trim().parse::<u16>() else {
@@ -1114,7 +1137,7 @@ fn try_forward_cue_callback_from_cli() -> bool {
     .finish();
   if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
     let req = format!(
-      "GET /cue-callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+      "GET {endpoint_path}?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
     );
     let _ = stream.write_all(req.as_bytes());
     let _ = stream.flush();
@@ -1125,7 +1148,7 @@ fn try_forward_cue_callback_from_cli() -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   #[cfg(desktop)]
-  if try_forward_cue_callback_from_cli() {
+  if try_forward_desktop_callback_from_cli() {
     return;
   }
 
@@ -1220,6 +1243,8 @@ pub fn run() {
             let app_inner = app_for_resize.clone();
             let mgr_inner = Arc::clone(&mgr_for_resize);
             tauri::async_runtime::spawn(async move {
+              #[cfg(target_os = "linux")]
+              mgr_inner.recompute_desktop_bounds(&app_inner).await;
               mgr_inner.trigger_silent_sync(&app_inner, false).await;
             });
           }
@@ -1302,6 +1327,7 @@ pub fn run() {
       reveal_downloaded_file,
       switch_account,
       set_modal_active,
+      collapse_active_session,
       open_official_site,
       resolve_uuid_conflict,
       dismiss_notice,

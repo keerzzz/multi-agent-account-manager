@@ -2411,6 +2411,7 @@ dependencies = [
  "base64 0.22.1",
  "block2",
  "futures-util",
+ "gtk",
  "hmac",
  "if-addrs",
  "objc2",

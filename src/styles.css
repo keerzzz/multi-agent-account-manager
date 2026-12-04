@@ -103,6 +103,10 @@ body,
   user-select: none;
 }
 
+.rail-brand.clickable {
+  cursor: pointer;
+}
+
 .rail-brand-img {
   width: 38px;
   height: 38px;
